@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <iconv.h>
 #include <signal.h>
 #include <errno.h>
 #include <time.h>
@@ -25,7 +26,7 @@
 #include <queue>
 #include <map>
 #include "typedef.h"
-#include "IBonDriver3.h"
+#include "IBonDriver4.h"
 
 #if __APPLE__
 #undef daemon
@@ -42,7 +43,7 @@ namespace BonDriverProxyEx {
 
 static char g_Host[256];
 static char g_Port[8];
-static size_t g_PacketFifoSize = 64;
+static size_t g_PacketFifoSize = 320;
 static DWORD g_TsPacketBufSize = (188 * 1024);
 static DWORD g_OpenTunerRetDelay;				// デフォルト値は0
 static BOOL g_DisableUnloadBonDriver = TRUE;	// bdplの標準はTRUEにする
@@ -86,6 +87,7 @@ class cProxyServerEx {
 	IBonDriver *m_pIBon;
 	IBonDriver2 *m_pIBon2;
 	IBonDriver3 *m_pIBon3;
+	IBonDriver4 *m_pIBon4;
 	HMODULE m_hModule;
 	SOCKET m_s;
 	pthread_cond_t m_c;
@@ -118,6 +120,8 @@ class cProxyServerEx {
 	BOOL SelectBonDriver(LPCSTR p, BYTE bChannelLock);
 	IBonDriver *CreateBonDriver();
 
+	const char *GetChannelName(char *buf, size_t size);
+
 	// IBonDriver
 	const BOOL OpenTuner(void);
 	void CloseTuner(void);
@@ -132,6 +136,14 @@ class cProxyServerEx {
 	const DWORD GetTotalDeviceNum(void);
 	const DWORD GetActiveDeviceNum(void);
 	const BOOL SetLnbPower(const BOOL bEnable);
+
+	// IBonDriver4
+	const QWORD GetPreErrorBitCount(void);
+	const QWORD GetPreTotalBitCount(void);
+	const QWORD GetPostErrorBitCount(void);
+	const QWORD GetPostTotalBitCount(void);
+	const QWORD GetErrorBlockCount(void);
+	const QWORD GetTotalBlockCount(void);
 
 public:
 	cProxyServerEx();

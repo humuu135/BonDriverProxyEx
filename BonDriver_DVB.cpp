@@ -2,17 +2,30 @@
 
 namespace BonDriver_DVB {
 
-static char g_strSpace[32];
-static stChannel g_stChannels[2][MAX_CH];
+#define STR_SPACE_SIZE 32
+#define INI_SPACE_BS 0
+#define INI_SPACE_CS 1
+#define INI_SPACE_T 2
+#define INI_SPACE_SPHD 3
+#define INI_SPACE_SPSD 4
+#define INI_SPACE_NUM 5
+static char g_strIniSpace[INI_SPACE_NUM][STR_SPACE_SIZE];	// 0:BS, 1:CS, 2:T, 3:SPHD, 4:SPSD
+static stChannel g_stIniChannels[INI_SPACE_NUM][MAX_CH];	// 0:BS, 1:CS, 2:T, 3:SPHD, 4:SPSD
+static DWORD g_dwSpaceCount;	// BonDriver Tuning Space Count
+static fe_delivery_system g_DeliverySystem[INI_SPACE_NUM];	// BonDriver Tuning Space
+static char* g_strSpace[INI_SPACE_NUM];	// BonDriver Tuning Space
+static stChannel* g_stChannels[INI_SPACE_NUM];	// BonDriver Tuning Space
 static int g_AdapterNo;
-static int g_Type;			// 0 : ISDB_S / 1 : ISDB_T  <-  判定はm_fefdにioctl()かけるまで保留
+//static int g_Type;			// 0 : ISDB_S / 1 : ISDB_T  <-  判定はm_fefdにioctl()かけるまで保留
 static int g_GetCnrMode;	// 0 : FE_READ_SIGNAL_STRENGTH / 1 : FE_READ_SNR / 2 : DTV_STAT_CNR
 static BOOL g_UseLNB;
 static BOOL g_UseServiceID;
+static DWORD g_dwOscillator = 11200000U;	// KHz
 static DWORD g_Crc32Table[256];
 static BOOL g_ModPMT;
 static BOOL g_TsSync;
 static DWORD g_dwDelFlag;
+static BOOL g_ddbridgeWorkaround = TRUE;
 
 static int Convert(char *src, char *dst, size_t dstsize)
 {
@@ -69,6 +82,36 @@ static BOOL IsTagMatch(const char *line, const char *tag, char **value)
 	return TRUE;
 }
 
+static unsigned int GetFrequency_S(int ch)
+{
+	unsigned int freq;
+	if (ch < 12)
+		freq = 1049480 + 38360 * ch;
+	else if (ch < 24)
+		freq = 1613000 + 40000 * (ch - 12);
+	else if (ch < 36)
+		freq = 1593000 + 40000 * (ch - 24);
+	else
+		freq = 1049480;	// 変な値なので0chに
+	return freq;
+}
+
+static unsigned int GetFrequency_T(int ch)
+{
+	unsigned int freq;
+	if (ch < 12)
+		freq = 93142857 + 6000000 * ch;
+	else if (ch < 17)
+		freq = 167142857 + 6000000 * (ch - 12);
+	else if (ch < 63)
+		freq = 195142857 + 6000000 * (ch - 17);
+	else if (ch < 113)
+		freq = 473142857 + 6000000 * (ch - 63);
+	else
+		freq = 93142857;	// 変な値なので0chに
+	return freq;
+}
+
 static int Init()
 {
 	FILE *fp;
@@ -86,18 +129,25 @@ static int Init()
 		return -2;
 	for (int i = 0; i < MAX_CH; i++)
 	{
-		g_stChannels[0][i].bUnused = TRUE;
-		g_stChannels[1][i].bUnused = TRUE;
+		for (int j = 0; j < 4; j++)
+			g_stIniChannels[j][i].bUnused = TRUE;
 	}
+	Convert((char *)"BS", g_strIniSpace[INI_SPACE_BS], STR_SPACE_SIZE);
+	Convert((char *)"CS110", g_strIniSpace[INI_SPACE_CS], STR_SPACE_SIZE);
+	Convert((char *)"地デジ", g_strIniSpace[INI_SPACE_T], STR_SPACE_SIZE);
+	Convert((char *)"スカパー！", g_strIniSpace[INI_SPACE_SPHD], STR_SPACE_SIZE);
+	Convert((char *)"STARdigio", g_strIniSpace[INI_SPACE_SPSD], STR_SPACE_SIZE);
 
 	int idx = 0;
 	BOOL baFlag = FALSE;
 	BOOL bgFlag = FALSE;
 	BOOL blFlag = FALSE;
 	BOOL bsFlag = FALSE;
+	BOOL boFlag = FALSE;
 	BOOL bmFlag = FALSE;
 	BOOL btFlag = FALSE;
 	BOOL bdFlag = FALSE;
+	BOOL bbFlag = FALSE;
 	while (::fgets(buf, sizeof(buf), fp))
 	{
 		if (buf[0] == ';')
@@ -107,10 +157,16 @@ static int Init()
 			*p-- = '\0';
 		if (p < buf)
 			continue;
-		if ((idx != 0) && IsTagMatch(buf, "#ISDB_S", NULL))
-			idx = 0;
-		else if ((idx != 1) && IsTagMatch(buf, "#ISDB_T", NULL))
-			idx = 1;
+		if ((idx != INI_SPACE_BS) && IsTagMatch(buf, "#ISDB_S_BS", NULL))
+			idx = INI_SPACE_BS;
+		else if ((idx != INI_SPACE_CS) && IsTagMatch(buf, "#ISDB_S_CS110", NULL))
+			idx = INI_SPACE_CS;
+		else if ((idx != INI_SPACE_T) && IsTagMatch(buf, "#ISDB_T", NULL))
+			idx = INI_SPACE_T;
+		else if ((idx != INI_SPACE_SPHD) && IsTagMatch(buf, "#SPHD", NULL))
+			idx = INI_SPACE_SPHD;
+		else if ((idx != INI_SPACE_SPSD) && IsTagMatch(buf, "#SPSD", NULL))
+			idx = INI_SPACE_SPSD;
 		else if (!baFlag && IsTagMatch(buf, "#ADAPTER_NO", &p))
 		{
 			g_AdapterNo = ::atoi(p);
@@ -131,6 +187,11 @@ static int Init()
 			g_UseServiceID = ::atoi(p);
 			bsFlag = TRUE;
 		}
+		else if (!boFlag && IsTagMatch(buf, "#OSCILLATOR", &p))
+		{
+			g_dwOscillator = (DWORD)::atoi(p);
+			boFlag = TRUE;
+		}
 		else if (!bmFlag && IsTagMatch(buf, "#MODPMT", &p))
 		{
 			g_ModPMT = ::atoi(p);
@@ -140,6 +201,11 @@ static int Init()
 		{
 			g_TsSync = ::atoi(p);
 			btFlag = TRUE;
+		}
+		else if (!bbFlag && IsTagMatch(buf, "#DDBRIDGEWORKAROUND", &p))
+		{
+			g_ddbridgeWorkaround = ::atoi(p);
+			bbFlag = TRUE;
 		}
 		else if (!bdFlag && IsTagMatch(buf, "#DEL", &p))
 		{
@@ -225,16 +291,74 @@ static int Init()
 				DWORD dw = ::atoi(cp[1]);
 				if (dw < MAX_CH)
 				{
-					if (Convert(cp[0], g_stChannels[idx][dw].strChName, MAX_CN_LEN) < 0)
+					if (Convert(cp[0], g_stIniChannels[idx][dw].strChName, MAX_CN_LEN) < 0)
 					{
 						::fclose(fp);
 						return -3;
 					}
-					g_stChannels[idx][dw].freq.frequencyno = ::atoi(cp[2]);
-					g_stChannels[idx][dw].freq.tsid = ::strtoul(cp[3], NULL, 16);
+					if (idx != INI_SPACE_SPHD && idx != INI_SPACE_SPSD) {
+						g_stIniChannels[idx][dw].freq.frequencyno = ::atoi(cp[2]);
+						g_stIniChannels[idx][dw].tone_mode = fe_sec_tone_mode::SEC_TONE_OFF;
+						g_stIniChannels[idx][dw].voltage = (idx == INI_SPACE_T || ! g_UseLNB) ? fe_sec_voltage::SEC_VOLTAGE_OFF : fe_sec_voltage::SEC_VOLTAGE_18;
+						g_stIniChannels[idx][dw].dwFrequency = (idx == INI_SPACE_T) ? GetFrequency_T(g_stIniChannels[idx][dw].freq.frequencyno) : GetFrequency_S(g_stIniChannels[idx][dw].freq.frequencyno);
+						g_stIniChannels[idx][dw].delivery_system = (idx == INI_SPACE_T) ? fe_delivery_system::SYS_ISDBT : fe_delivery_system::SYS_ISDBS;
+					}
+					else {
+						// SPHD / SPSD
+						g_stIniChannels[idx][dw].freq.frequencyno = 0;
+						// 0文字目は 3 or 4
+						char *buf = cp[2];
+						if (strlen(buf) != 8) {
+							// Format Error in readIniFile; Wrong Size.
+							::fclose(fp);
+							return -4;
+						}
+						if (buf[0] == '3') {
+							g_stIniChannels[idx][dw].tone_mode = fe_sec_tone_mode::SEC_TONE_OFF;
+						} else if (buf[0] == '4') {
+							g_stIniChannels[idx][dw].tone_mode = fe_sec_tone_mode::SEC_TONE_ON;
+						} else {
+							// Format Error in readIniFile; Wrong Bird.
+							::fclose(fp);
+							return -5;
+						}
+						// 1文字目は H or V
+						if (buf[1] == 'V') {
+							g_stIniChannels[idx][dw].voltage = fe_sec_voltage::SEC_VOLTAGE_13;
+						}
+						else if (buf[1] == 'H') {
+							g_stIniChannels[idx][dw].voltage = fe_sec_voltage::SEC_VOLTAGE_18;
+						} else {
+							// Format Error in readIniFile; Wrong Polarization.
+							::fclose(fp);
+							return -6;
+						}
+						// 2-6文字目は周波数([0-9])MHz
+						g_stIniChannels[idx][dw].dwFrequency = ::atoi(&buf[2]);
+						if ((g_stIniChannels[idx][dw].dwFrequency < 12000) ||
+							(g_stIniChannels[idx][dw].dwFrequency > 13000)) {
+								// Format Error in readIniFile; Wrong Frequency.
+								::fclose(fp);
+								return -7;
+						}
+						// MHz to KHz
+						g_stIniChannels[idx][dw].dwFrequency *= 1000;
+						// 7文字目は S or H (SD/HD)
+						if (buf[7] == 'H') {
+							g_stIniChannels[idx][dw].delivery_system = fe_delivery_system::SYS_DVBS2;
+						} else if (buf[7] == 'S') {
+							g_stIniChannels[idx][dw].delivery_system = fe_delivery_system::SYS_DVBS;
+						}
+						else {
+							// Format Error in readIniFile; Wrong Delivery System.
+							::fclose(fp);
+							return -8;
+						}
+					}
+					g_stIniChannels[idx][dw].freq.tsid = ::strtoul(cp[3], NULL, 16);
 					if (g_UseServiceID)
-						g_stChannels[idx][dw].ServiceID = ::strtoul(cp[4], NULL, 10);
-					g_stChannels[idx][dw].bUnused = FALSE;
+						g_stIniChannels[idx][dw].ServiceID = ::strtoul(cp[4], NULL, 10);
+					g_stIniChannels[idx][dw].bUnused = FALSE;
 				}
 			}
 		}
@@ -277,36 +401,6 @@ static float CalcCNR_T(uint16_t signal)
 	return (float)((0.000024 * P * P * P * P) - (0.0016 * P * P * P) + (0.0398 * P * P) + (0.5491 * P) + 3.0965);
 }
 
-static unsigned int GetFrequency_S(int ch)
-{
-	unsigned int freq;
-	if (ch < 12)
-		freq = 1049480 + 38360 * ch;
-	else if (ch < 24)
-		freq = 1613000 + 40000 * (ch - 12);
-	else if (ch < 36)
-		freq = 1593000 + 40000 * (ch - 24);
-	else
-		freq = 1049480;	// 変な値なので0chに
-	return freq;
-}
-
-static unsigned int GetFrequency_T(int ch)
-{
-	unsigned int freq;
-	if (ch < 12)
-		freq = 93142857 + 6000000 * ch;
-	else if (ch < 17)
-		freq = 167142857 + 6000000 * (ch - 12);
-	else if (ch < 63)
-		freq = 195142857 + 6000000 * (ch - 17);
-	else if (ch < 113)
-		freq = 473142857 + 6000000 * (ch - 63);
-	else
-		freq = 93142857;	// 変な値なので0chに
-	return freq;
-}
-
 cBonDriverDVB *cBonDriverDVB::m_spThis = NULL;
 cCriticalSection cBonDriverDVB::m_sInstanceLock;
 BOOL cBonDriverDVB::m_sbInit = TRUE;
@@ -341,6 +435,12 @@ cBonDriverDVB::cBonDriverDVB() : m_fifoTS(m_c, m_m), m_fifoRawTS(m_c, m_m), m_St
 	m_hTsRead = m_hTsSplit = 0;
 	m_bStopTsRead = m_bChannelChanged = m_bUpdateCNR = FALSE;
 	m_dwUnitSize = m_dwSyncBufPos = 0;
+	m_PreErrorBitCount = 0;
+	m_PreTotalBitCount = 0;
+	m_PostErrorBitCount = 0;
+	m_PostTotalBitCount = 0;
+	m_ErrorBlockCount = 0;
+	m_TotalBlockCount = 0;
 
 	pthread_mutexattr_t attr;
 	::pthread_mutexattr_init(&attr);
@@ -376,31 +476,73 @@ const BOOL cBonDriverDVB::OpenTuner(void)
 		return FALSE;
 	}
 
-	dvb_frontend_info info;
-	if (::ioctl(m_fefd, FE_GET_INFO, &info) < 0)
-	{
-		::fprintf(stderr, "OpenTuner() ioctl(FE_GET_INFO) error: adapter%d\n", g_AdapterNo);
+	// デリバリーシステムの列挙
+	g_dwSpaceCount = 0;
+    unsigned int delsys_bits = 0;
+    unsigned int delsys_count;
+    struct dtv_property prop[1];
+    struct dtv_properties cmdseq = {.num = 1, .props = prop};
+    prop[0].cmd = DTV_ENUM_DELSYS;
+    if (::ioctl(m_fefd, FE_GET_PROPERTY, &cmdseq) < 0) {
+		::fprintf(stderr, "OpenTuner() ioctl(FE_GET_PROPERTY(DTV_ENUM_DELSYS)) error: adapter%d\n", g_AdapterNo);
+		goto err1;
+    }
+    delsys_count = prop[0].u.buffer.len;
+    if (delsys_count == 0) {
+		::fprintf(stderr, "OpenTuner() no delivery systems error: adapter%d\n", g_AdapterNo);
 		goto err1;
 	}
-
-	char *p;
-	if (info.type == FE_QPSK)
-	{
-		g_Type = 0;
-		p = (char *)"BS/CS110";
+    for (unsigned int i = 0; i < delsys_count; i++) {
+        fe_delivery_system delsys = (fe_delivery_system)prop[0].u.buffer.data[i];
+		switch(delsys) {
+			case fe_delivery_system::SYS_ISDBS:
+				delsys_bits |= 0x01;
+				break;
+			case fe_delivery_system::SYS_ISDBT:
+				delsys_bits |= 0x02;
+				break;
+			case fe_delivery_system::SYS_DVBS2:
+				delsys_bits |= 0x04;
+				break;
+			case fe_delivery_system::SYS_DVBS:
+				delsys_bits |= 0x08;
+				break;
+			default:
+				break;
 	}
-	else if (info.type == FE_OFDM)
-	{
-		g_Type = 1;
-		p = (char *)"UHF";
 	}
-	else
-	{
-		::fprintf(stderr, "OpenTuner() adapter type unknown: adapter%d\n", g_AdapterNo);
-		goto err1;
+	if (delsys_bits & 0x01) {
+		// BS, CS
+		g_DeliverySystem[g_dwSpaceCount] = fe_delivery_system::SYS_ISDBS;
+		g_strSpace[g_dwSpaceCount] = g_strIniSpace[INI_SPACE_BS];
+		g_stChannels[g_dwSpaceCount] = g_stIniChannels[INI_SPACE_BS];
+		g_dwSpaceCount++;
+		g_DeliverySystem[g_dwSpaceCount] = fe_delivery_system::SYS_ISDBS;
+		g_strSpace[g_dwSpaceCount] = g_strIniSpace[INI_SPACE_CS];
+		g_stChannels[g_dwSpaceCount] = g_stIniChannels[INI_SPACE_CS];
+		g_dwSpaceCount++;
 	}
-	if (Convert(p, g_strSpace, sizeof(g_strSpace)) < 0)
-		goto err1;
+	if (delsys_bits & 0x02) {
+		// T
+		g_DeliverySystem[g_dwSpaceCount] = fe_delivery_system::SYS_ISDBT;
+		g_strSpace[g_dwSpaceCount] = g_strIniSpace[INI_SPACE_T];
+		g_stChannels[g_dwSpaceCount] = g_stIniChannels[INI_SPACE_T];
+		g_dwSpaceCount++;
+	}
+	if (delsys_bits & 0x04) {
+		// SPHD
+		g_DeliverySystem[g_dwSpaceCount] = fe_delivery_system::SYS_DVBS2;
+		g_strSpace[g_dwSpaceCount] = g_strIniSpace[INI_SPACE_SPHD];
+		g_stChannels[g_dwSpaceCount] = g_stIniChannels[INI_SPACE_SPHD];
+		g_dwSpaceCount++;
+	}
+	if (delsys_bits & 0x08) {
+		// SPSD
+		g_DeliverySystem[g_dwSpaceCount] = fe_delivery_system::SYS_DVBS;
+		g_strSpace[g_dwSpaceCount] = g_strIniSpace[INI_SPACE_SPSD];
+		g_stChannels[g_dwSpaceCount] = g_stIniChannels[INI_SPACE_SPSD];
+		g_dwSpaceCount++;
+	}
 
 	::sprintf(buf, "/dev/dvb/adapter%d/demux0", g_AdapterNo);
 	m_dmxfd = ::open(buf, O_RDONLY | O_CLOEXEC);
@@ -433,7 +575,8 @@ const BOOL cBonDriverDVB::OpenTuner(void)
 		goto err0;
 	}
 
-	if (g_UseLNB && (g_Type == 0))
+	// 電源供給はデリバリーシステムがISDB-Sが唯一の場合のみ
+	if (g_UseLNB && g_dwSpaceCount == 1 && g_DeliverySystem[0] == fe_delivery_system::SYS_ISDBS)
 	{
 		dtv_property prop[1];
 		prop[0].cmd = DTV_VOLTAGE;
@@ -470,7 +613,8 @@ void cBonDriverDVB::CloseTuner(void)
 			::pthread_join(m_hTsRead, NULL);
 			m_hTsRead = 0;
 		}
-		if (g_UseLNB && (g_Type == 0))
+		// 電源供給はデリバリーシステムがISDB-Sが唯一の場合のみ
+		if (g_UseLNB && g_dwSpaceCount == 1 && g_DeliverySystem[0] == fe_delivery_system::SYS_ISDBS)
 		{
 			dtv_property prop[1];
 			prop[0].cmd = DTV_VOLTAGE;
@@ -594,22 +738,22 @@ LPCTSTR cBonDriverDVB::EnumTuningSpace(const DWORD dwSpace)
 {
 	if (!m_bTuner)
 		return NULL;
-	if (dwSpace != 0)
+	if (dwSpace >= g_dwSpaceCount)
 		return NULL;
-	return (LPCTSTR)g_strSpace;
+	return (LPCTSTR)g_strSpace[dwSpace];
 }
 
 LPCTSTR cBonDriverDVB::EnumChannelName(const DWORD dwSpace, const DWORD dwChannel)
 {
 	if (!m_bTuner)
 		return NULL;
-	if (dwSpace != 0)
+	if (dwSpace >= g_dwSpaceCount)
 		return NULL;
 	if (dwChannel >= MAX_CH)
 		return NULL;
-	if (g_stChannels[g_Type][dwChannel].bUnused)
+	if (g_stChannels[dwSpace][dwChannel].bUnused)
 		return NULL;
-	return (LPCTSTR)(g_stChannels[g_Type][dwChannel].strChName);
+	return (LPCTSTR)(g_stChannels[dwSpace][dwChannel].strChName);
 }
 
 // 経緯的にはDTV_ISDBS_TS_IDがDTV_STREAM_IDに置き換わり、その際にDTV_ISDBS_TS_ID_LEGACYが
@@ -623,13 +767,13 @@ const BOOL cBonDriverDVB::SetChannel(const DWORD dwSpace, const DWORD dwChannel)
 	BOOL bFlag;
 	if (!m_bTuner)
 		goto err;
-	if (dwSpace != 0)
+	if (dwSpace >= g_dwSpaceCount)
 		goto err;
 	if (dwChannel >= MAX_CH)
 		goto err;
-	if (g_stChannels[g_Type][dwChannel].bUnused)
+	if (g_stChannels[dwSpace][dwChannel].bUnused)
 		goto err;
-	if (dwChannel == m_dwChannel)
+	if (dwSpace == m_dwSpace && dwChannel == m_dwChannel)
 		return TRUE;
 
 	bFlag = TRUE;
@@ -637,41 +781,149 @@ const BOOL cBonDriverDVB::SetChannel(const DWORD dwSpace, const DWORD dwChannel)
 	{
 		if (m_dwChannel != 0x7fffffff)
 		{
-			if ((g_stChannels[g_Type][dwChannel].freq.frequencyno == g_stChannels[g_Type][m_dwChannel].freq.frequencyno) &&
-				(g_stChannels[g_Type][dwChannel].freq.tsid == g_stChannels[g_Type][m_dwChannel].freq.tsid))
+			if (g_stChannels[dwSpace][dwChannel].delivery_system == g_stChannels[m_dwSpace][m_dwChannel].delivery_system) {
+				if ((g_stChannels[dwSpace][dwChannel].delivery_system == fe_delivery_system::SYS_ISDBS) ||
+					(g_stChannels[dwSpace][dwChannel].delivery_system == fe_delivery_system::SYS_ISDBT))
+				{
+					if ((g_stChannels[dwSpace][dwChannel].freq.frequencyno == g_stChannels[m_dwSpace][m_dwChannel].freq.frequencyno) &&
+						(g_stChannels[dwSpace][dwChannel].freq.tsid == g_stChannels[m_dwSpace][m_dwChannel].freq.tsid))
+					{
+						bFlag = FALSE;
+					}
+				}
+				else {
+					if ((g_stChannels[dwSpace][dwChannel].tone_mode == g_stChannels[m_dwSpace][m_dwChannel].tone_mode) &&
+						(g_stChannels[dwSpace][dwChannel].voltage == g_stChannels[m_dwSpace][m_dwChannel].voltage) &&
+						(g_stChannels[dwSpace][dwChannel].dwFrequency == g_stChannels[m_dwSpace][m_dwChannel].dwFrequency))
 			{
 				bFlag = FALSE;
 			}
 		}
+			}
+		}
 		m_bChannelChanged = TRUE;
-		m_dwServiceID = g_stChannels[g_Type][dwChannel].ServiceID;
+		m_dwServiceID = g_stChannels[dwSpace][dwChannel].ServiceID;
 	}
 
 	if (bFlag)
 	{
 		unsigned int f;
-		dtv_property prop[3];
+		dtv_property prop[20];
 		dtv_properties props;
+		int i = 0;
 //		::memset(&props, 0, sizeof(props));
-		if (g_Type == 0)
-		{
-			f = GetFrequency_S(g_stChannels[g_Type][dwChannel].freq.frequencyno);
-			prop[0].cmd = DTV_FREQUENCY;
-			prop[0].u.data = f;
-			prop[1].cmd = DTV_STREAM_ID;
-			prop[1].u.data = g_stChannels[g_Type][dwChannel].freq.tsid;
-			prop[2].cmd = DTV_TUNE;
+		switch (g_stChannels[dwSpace][dwChannel].delivery_system) {
+			case fe_delivery_system::SYS_ISDBS:
+				f = GetFrequency_S(g_stChannels[dwSpace][dwChannel].freq.frequencyno);
+				prop[i].cmd = DTV_FREQUENCY;
+				prop[i].u.data = f;
+				i++;
+				prop[i].cmd = DTV_STREAM_ID;
+				prop[i].u.data = g_stChannels[dwSpace][dwChannel].freq.tsid;
+				i++;
+				if (g_UseLNB && g_dwSpaceCount > 1) {
+					prop[i].cmd = DTV_VOLTAGE;
+					prop[i].u.data = fe_sec_voltage::SEC_VOLTAGE_18;
+					i++;
+				}
+				prop[i].cmd = DTV_TUNE;
+				i++;
 			props.props = prop;
-			props.num = 3;
+				props.num = i;
+				break;
+			case fe_delivery_system::SYS_ISDBT:
+				f = GetFrequency_T(g_stChannels[dwSpace][dwChannel].freq.frequencyno);
+				prop[i].cmd = DTV_FREQUENCY;
+				prop[i].u.data = f;
+				i++;
+				if (g_UseLNB && g_dwSpaceCount > 1) {
+					prop[i].cmd = DTV_VOLTAGE;
+					prop[i].u.data = fe_sec_voltage::SEC_VOLTAGE_OFF;
+					i++;
 		}
-		else
-		{
-			f = GetFrequency_T(g_stChannels[g_Type][dwChannel].freq.frequencyno);
-			prop[0].cmd = DTV_FREQUENCY;
-			prop[0].u.data = f;
-			prop[1].cmd = DTV_TUNE;
+				prop[i].cmd = DTV_TUNE;
+				i++;
+				props.props = prop;
+				props.num = i;
+				break;
+			case fe_delivery_system::SYS_DVBS2:
+				prop[i].cmd = DTV_DELIVERY_SYSTEM;
+				prop[i].u.data = g_stChannels[dwSpace][dwChannel].delivery_system;
+				i++;
+				prop[i].cmd = DTV_TONE;
+				prop[i].u.data = g_stChannels[dwSpace][dwChannel].tone_mode;
+				i++;
+				prop[i].cmd = DTV_VOLTAGE;
+				prop[i].u.data = g_stChannels[dwSpace][dwChannel].voltage;
+				i++;
+				prop[i].cmd = DTV_FREQUENCY;
+				prop[i].u.data = g_stChannels[dwSpace][dwChannel].dwFrequency - g_dwOscillator;
+				i++;
+				// DVBS2 tune parameters
+				prop[i].cmd = DTV_MODULATION;
+				prop[i].u.data = PSK_8;
+				i++;
+				prop[i].cmd = DTV_SYMBOL_RATE;
+				prop[i].u.data = 23303 * 1000;
+				i++;
+				prop[i].cmd = DTV_INNER_FEC;
+				prop[i].u.data = FEC_3_5;
+				i++;
+				prop[i].cmd = DTV_INVERSION;
+				prop[i].u.data = INVERSION_AUTO;
+				i++;
+				prop[i].cmd = DTV_ROLLOFF;
+				prop[i].u.data = ROLLOFF_AUTO;
+				i++;
+				prop[i].cmd = DTV_PILOT;
+				prop[i].u.data = PILOT_AUTO;
+				i++;
+				prop[i].cmd = DTV_TUNE;
+				i++;
+				props.props = prop;
+				props.num = i;
+				break;
+			case fe_delivery_system::SYS_DVBS:
+				prop[i].cmd = DTV_DELIVERY_SYSTEM;
+				prop[i].u.data = g_stChannels[dwSpace][dwChannel].delivery_system;
+				i++;
+				prop[i].cmd = DTV_TONE;
+				prop[i].u.data = g_stChannels[dwSpace][dwChannel].tone_mode;
+				i++;
+				prop[i].cmd = DTV_VOLTAGE;
+				prop[i].u.data = g_stChannels[dwSpace][dwChannel].voltage;
+				i++;
+				prop[i].cmd = DTV_FREQUENCY;
+				prop[i].u.data = g_stChannels[dwSpace][dwChannel].dwFrequency - g_dwOscillator;
+				i++;
+				// DVBS tune parameters
+				prop[i].cmd = DTV_MODULATION;
+				prop[i].u.data = QPSK;
+				i++;
+				prop[i].cmd = DTV_SYMBOL_RATE;
+				prop[i].u.data = 21096 * 1000;
+				i++;
+				prop[i].cmd = DTV_INNER_FEC;
+				prop[i].u.data = FEC_3_4;
+				i++;
+				prop[i].cmd = DTV_INVERSION;
+				prop[i].u.data = INVERSION_AUTO;
+				i++;
+				prop[i].cmd = DTV_ROLLOFF;
+				prop[i].u.data = ROLLOFF_AUTO;
+				i++;
+				prop[i].cmd = DTV_PILOT;
+				prop[i].u.data = PILOT_AUTO;
+				i++;
+				prop[i].cmd = DTV_TUNE;
+				i++;
 			props.props = prop;
-			props.num = 2;
+				props.num = i;
+				break;
+			default:
+				::fprintf(stderr, "SetChannel() ioctl(FE_SET_PROPERTY) error: unknown deliverysystem(%d) adapter%d\n",
+					g_stChannels[dwSpace][dwChannel].delivery_system, g_AdapterNo);
+				goto err;
 		}
 
 		if (::ioctl(m_fefd, FE_SET_PROPERTY, &props) < 0)
@@ -710,6 +962,8 @@ const BOOL cBonDriverDVB::SetChannel(const DWORD dwSpace, const DWORD dwChannel)
 		LOCK(m_writeLock);
 		TsFlush(g_UseServiceID);
 		m_bUpdateCNR = TRUE;
+		m_dwSpace = dwSpace;
+		m_dwChannel = dwChannel;
 	}
 
 	if (!m_hTsRead)
@@ -722,12 +976,16 @@ const BOOL cBonDriverDVB::SetChannel(const DWORD dwSpace, const DWORD dwChannel)
 		}
 	}
 
-	m_dwSpace = dwSpace;
-	m_dwChannel = dwChannel;
 	return TRUE;
 err:
 	m_bChannelChanged = FALSE;
 	m_fCNR = 0;
+	m_PreErrorBitCount = 0;
+	m_PreTotalBitCount = 0;
+	m_PostErrorBitCount = 0;
+	m_PostTotalBitCount = 0;
+	m_ErrorBlockCount = 0;
+	m_TotalBlockCount = 0;
 	return FALSE;
 }
 
@@ -739,6 +997,81 @@ const DWORD cBonDriverDVB::GetCurSpace(void)
 const DWORD cBonDriverDVB::GetCurChannel(void)
 {
 	return m_dwChannel;
+}
+
+const DWORD cBonDriverDVB::GetTotalDeviceNum(void)
+{
+	return 1;
+}
+
+const DWORD cBonDriverDVB::GetActiveDeviceNum(void)
+{
+	return m_bTuner ? 1 : 0;
+}
+
+const BOOL cBonDriverDVB::SetLnbPower(const BOOL bEnable)
+{
+	return FALSE;
+}
+
+const QWORD cBonDriverDVB::GetPreErrorBitCount(void)
+{
+	timespec ts;
+	ts.tv_sec = 0;
+	ts.tv_nsec = 10 * 1000 * 1000;
+	for (int i = 0; m_bUpdateCNR && (i < 50); i++)
+		::nanosleep(&ts, NULL);
+	return m_PreErrorBitCount;
+}
+
+const QWORD cBonDriverDVB::GetPreTotalBitCount(void)
+{
+	timespec ts;
+	ts.tv_sec = 0;
+	ts.tv_nsec = 10 * 1000 * 1000;
+	for (int i = 0; m_bUpdateCNR && (i < 50); i++)
+		::nanosleep(&ts, NULL);
+	return m_PreTotalBitCount;
+}
+
+const QWORD cBonDriverDVB::GetPostErrorBitCount(void)
+{
+	timespec ts;
+	ts.tv_sec = 0;
+	ts.tv_nsec = 10 * 1000 * 1000;
+	for (int i = 0; m_bUpdateCNR && (i < 50); i++)
+		::nanosleep(&ts, NULL);
+	return m_PostErrorBitCount;
+}
+
+const QWORD cBonDriverDVB::GetPostTotalBitCount(void)
+{
+	timespec ts;
+	ts.tv_sec = 0;
+	ts.tv_nsec = 10 * 1000 * 1000;
+	for (int i = 0; m_bUpdateCNR && (i < 50); i++)
+		::nanosleep(&ts, NULL);
+	return m_PostTotalBitCount;
+}
+
+const QWORD cBonDriverDVB::GetErrorBlockCount(void)
+{
+	timespec ts;
+	ts.tv_sec = 0;
+	ts.tv_nsec = 10 * 1000 * 1000;
+	for (int i = 0; m_bUpdateCNR && (i < 50); i++)
+		::nanosleep(&ts, NULL);
+	return m_ErrorBlockCount;
+}
+
+const QWORD cBonDriverDVB::GetTotalBlockCount(void)
+{
+	timespec ts;
+	ts.tv_sec = 0;
+	ts.tv_nsec = 10 * 1000 * 1000;
+	for (int i = 0; m_bUpdateCNR && (i < 50); i++)
+		::nanosleep(&ts, NULL);
+	return m_TotalBlockCount;
 }
 
 void *cBonDriverDVB::TsReader(LPVOID pv)
@@ -783,19 +1116,74 @@ void *cBonDriverDVB::TsReader(LPVOID pv)
 			if (g_GetCnrMode == 2)
 			{
 #ifdef DTV_STAT_CNR
-				dtv_property prop[1];
+				dtv_property prop[7];
 //				::memset(prop, 0, sizeof(prop));
 				prop[0].cmd = DTV_STAT_CNR;
+				prop[1].cmd = DTV_STAT_PRE_ERROR_BIT_COUNT;
+				prop[2].cmd = DTV_STAT_PRE_TOTAL_BIT_COUNT;
+				prop[3].cmd = DTV_STAT_POST_ERROR_BIT_COUNT;
+				prop[4].cmd = DTV_STAT_POST_TOTAL_BIT_COUNT;
+				prop[5].cmd = DTV_STAT_ERROR_BLOCK_COUNT;
+				prop[6].cmd = DTV_STAT_TOTAL_BLOCK_COUNT;
 
 				dtv_properties props;
 //				::memset(&props, 0, sizeof(props));
 				props.props = prop;
-				props.num = 1;
+				props.num = 7;
 
 				if (::ioctl(pDVB->m_fefd, FE_GET_PROPERTY, &props) < 0)
 					::fprintf(stderr, "TsReader() ioctl(FE_GET_PROPERTY:DTV_STAT_CNR) error: adapter%d\n", g_AdapterNo);
-				else
+				else {
 					f = (float)prop[0].u.st.stat[0].svalue / 1000;
+					if (g_ddbridgeWorkaround) {
+						pDVB->m_PreErrorBitCount = 0;
+						pDVB->m_PreTotalBitCount = 0;
+						pDVB->m_PostErrorBitCount = 0;
+						pDVB->m_PostTotalBitCount = 0;
+						if (pDVB->m_bUpdateCNR)
+						{
+							// 値が定まっていないのでスキップ
+							pDVB->m_ErrorBlockCount = 0;
+							pDVB->m_TotalBlockCount = 0;
+						}
+						else {
+							QWORD beforeErrorBlockCount = pDVB->m_ErrorBlockCount;
+							if (g_DeliverySystem[pDVB->m_dwSpace] == fe_delivery_system::SYS_DVBS) {
+								pDVB->m_ErrorBlockCount = prop[1].u.st.stat[0].scale == FE_SCALE_COUNTER ? prop[1].u.st.stat[0].uvalue : 0;
+								pDVB->m_TotalBlockCount = prop[2].u.st.stat[0].scale == FE_SCALE_COUNTER ? prop[2].u.st.stat[0].uvalue / (188 * 8) : 0;
+							}
+							else if (g_DeliverySystem[pDVB->m_dwSpace] == fe_delivery_system::SYS_DVBS2) {
+								pDVB->m_ErrorBlockCount = prop[5].u.st.stat[0].scale == FE_SCALE_COUNTER ? prop[5].u.st.stat[0].uvalue : 0;
+								pDVB->m_TotalBlockCount = prop[6].u.st.stat[0].scale == FE_SCALE_COUNTER ? prop[6].u.st.stat[0].uvalue : 0;
+								// 稀に初回呼び出し時に0が返ってくるが、いつも1以上が返ってくるので、0以外の場合は1引く
+								if (pDVB->m_ErrorBlockCount != 0) {
+									pDVB->m_ErrorBlockCount--;
+								}
+							}
+							else {
+								pDVB->m_ErrorBlockCount = 0;
+								pDVB->m_TotalBlockCount = 0;
+							}
+							if (pDVB->m_ErrorBlockCount > beforeErrorBlockCount) {
+								::fprintf(stderr, "TsReader() ErrorBlockCount increased by %llu (adapter[%d] space[%u] ch[%u][%c%c] signal[%2.2f] before[%llu] after[%llu] total[%llu])\n",
+									pDVB->m_ErrorBlockCount - beforeErrorBlockCount, g_AdapterNo, pDVB->m_dwSpace,
+									pDVB->m_dwChannel,
+									g_stChannels[pDVB->m_dwSpace][pDVB->m_dwChannel].tone_mode == SEC_TONE_OFF ? '3' : '4',
+									g_stChannels[pDVB->m_dwSpace][pDVB->m_dwChannel].voltage == SEC_VOLTAGE_13 ? 'V' : g_stChannels[pDVB->m_dwSpace][pDVB->m_dwChannel].voltage == SEC_VOLTAGE_18 ? 'H' : '-',
+									f, beforeErrorBlockCount, pDVB->m_ErrorBlockCount, pDVB->m_TotalBlockCount);
+								::fflush(stderr);
+							}
+						}
+					}
+					else {
+						pDVB->m_PreErrorBitCount = prop[1].u.st.stat[0].scale == FE_SCALE_COUNTER ? prop[1].u.st.stat[0].uvalue : 0;
+						pDVB->m_PreTotalBitCount = prop[2].u.st.stat[0].scale == FE_SCALE_COUNTER ? prop[2].u.st.stat[0].uvalue : 0;
+						pDVB->m_PostErrorBitCount = prop[3].u.st.stat[0].scale == FE_SCALE_COUNTER ? prop[3].u.st.stat[0].uvalue : 0;
+						pDVB->m_PostTotalBitCount = prop[4].u.st.stat[0].scale == FE_SCALE_COUNTER ? prop[4].u.st.stat[0].uvalue : 0;
+						pDVB->m_ErrorBlockCount = prop[5].u.st.stat[0].scale == FE_SCALE_COUNTER ? prop[5].u.st.stat[0].uvalue : 0;
+						pDVB->m_TotalBlockCount = prop[6].u.st.stat[0].scale == FE_SCALE_COUNTER ? prop[6].u.st.stat[0].uvalue : 0;
+					}
+				}
 #endif
 			}
 			else if (g_GetCnrMode == 1)
@@ -813,10 +1201,22 @@ void *cBonDriverDVB::TsReader(LPVOID pv)
 					::fprintf(stderr, "TsReader() ioctl(FE_READ_SIGNAL_STRENGTH) error: adapter%d\n", g_AdapterNo);
 				else
 				{
-					if (g_Type == 0)
+					// 信号強度
+					switch (g_DeliverySystem[pDVB->m_dwSpace]) {
+						case fe_delivery_system::SYS_ISDBS:
 						f = CalcCNR_S(signal);
-					else
+							break;
+						case fe_delivery_system::SYS_ISDBT:
 						f = CalcCNR_T(signal);
+							break;
+						case fe_delivery_system::SYS_DVBS2:
+						case fe_delivery_system::SYS_DVBS:
+							// TODO 信号強度
+							f = CalcCNR_S(signal);
+							break;
+						default:
+							break;
+					}
 				}
 			}
 			pDVB->m_fCNR = f;
@@ -896,9 +1296,9 @@ void *cBonDriverDVB::TsSplitter(LPVOID pv)
 	BYTE *pTsBuf, pPAT[TS_PKTSIZE];
 	BYTE pPMT[4104+TS_PKTSIZE];	// 4104 = 8(TSヘッダ + pointer_field + table_idからsection_length) + 4096(セクション長最大値)
 	BYTE pPMTPackets[TS_PKTSIZE*32];
-	int pos, iNumSplit;
-	unsigned char pat_ci, rpmt_ci, wpmt_ci, lpmt_version, lcat_version, ver;
-	unsigned short ltsid, pidPMT, pidEMM, pmt_tail;
+	int pos, iNumSplit = 0;
+	unsigned char pat_ci, rpmt_ci = 0, wpmt_ci, lpmt_version, lcat_version, ver;
+	unsigned short ltsid, pidPMT, pidEMM, pmt_tail = 0;
 	BOOL bChangePMT, bSplitPMT, bPMTComplete;
 	pid_set pids, save_pids[2], *p_new_pids, *p_old_pids;
 

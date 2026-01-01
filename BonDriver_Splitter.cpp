@@ -1058,11 +1058,13 @@ void *cBonDriverSplitter::TsSplitter(LPVOID pv)
 	BYTE pPMT[4104+TS_PKTSIZE];	// 4104 = 8(TSヘッダ + pointer_field + table_idからsection_length) + 4096(セクション長最大値)
 	BYTE pPMTPackets[TS_PKTSIZE*32];
 	DWORD &pos = pThis->m_dwSplitterPos;
-	int iNumSplit;
-	unsigned char pat_ci, rpmt_ci, wpmt_ci, lpmt_version, lcat_version, ver;
-	unsigned short ltsid, pidPMT, pidEMM, pmt_tail;
+	int iNumSplit = 0;
+	unsigned char pat_ci, rpmt_ci = 0, wpmt_ci, lpmt_version, lcat_version, ver;
+	unsigned short ltsid, pidPMT, pidEMM, pmt_tail = 0;
 	BOOL bChangePMT, bSplitPMT, bPMTComplete;
 	pid_set pids, save_pids[2], *p_new_pids, *p_old_pids;
+	BYTE rawPat[(TS_PKTSIZE-4) * 23];
+	DWORD rawPatSize = 0;
 
 	pTsBuf = new BYTE[TS_BUFSIZE];
 	pos = 0;
@@ -1109,6 +1111,113 @@ void *cBonDriverSplitter::TsSplitter(LPVOID pv)
 				unsigned short pid = GetPID(&pSrc[1]);
 				if (pid == 0x0000)	// PAT
 				{
+					// ビットエラーがあったら無視
+					if (pSrc[1] & 0x80)
+						goto next;
+					// adaptation_fieldがあったら無視
+					if (pSrc[3] & 0x20) 
+						goto next;
+
+					if (pSrc[1] & 0x40) {
+						// payload start
+						rawPatSize = 0;
+					}
+
+					// rawPatバッファに収まらない場合は無視
+					if ((rawPatSize + (TS_PKTSIZE-4)) >= sizeof rawPat)
+						goto next;
+
+					// rawPatバッファにコピー
+					::memcpy(&rawPat[rawPatSize], &pSrc[4], TS_PKTSIZE-4);
+					rawPatSize += TS_PKTSIZE-4;
+
+					// PSIセクション長
+					DWORD len = (((DWORD)(rawPat[2] & 0x0f) << 8) | rawPat[3]);
+					if (rawPatSize >= (len + 4)) {
+						// PSIセクション長とPSIテーブルヘッダ長以上あれば全部たまっている
+						// rawPatに全部たまった
+						// table header : table_idからsection_lengthまでの4バイト
+						// table syntax : transport_stream_idからlast_section_numberまでの5バイト
+						DWORD off = 4 + 5;
+						// PSIセクション長からtable syntaxの先頭5バイト分とcrc分を引く
+						len -= 5 + 4;
+
+						while (len >= 4) {
+							unsigned short sid = GetSID(&rawPat[off]);
+							if (pThis->m_dwServiceID == sid)
+							{
+								pid = GetPID(&rawPat[off+2]);
+								break;
+							}
+							off += 4;
+							len -= 4;
+						}
+						if (pid != 0x0000)	// 対象ServiceIDのPMTのPIDが取得できた
+						{
+							// transport_stream_id
+							unsigned short tsid = ((unsigned short)rawPat[4] << 8) | rawPat[5];
+							if (pidPMT != pid || ltsid != tsid)	// PMTのPIDが更新された or チャンネルが変更された
+							{
+								// TSヘッダ
+								pPAT[0] = 0x47;
+								pPAT[1] = 0x60;
+								pPAT[2] = 0x00;
+								pPAT[3] = pat_ci;
+								// pointer_field
+								pPAT[4] = 0x00;
+								// PAT
+								pPAT[5] = 0x00;		// table_id
+								pPAT[6] = 0xb0;		// section_syntax_indicator(1) + '0'(1) + reserved(2) + section_length(4/12)
+								pPAT[7] = 0x11;		// section_length(8/12)
+								pPAT[8] = tsid >> 8;
+								pPAT[9] = tsid & 0xff;
+								pPAT[10] = 0xc1;	// reserved(2) + version_number(5) + current_next_indicator(1)
+								pPAT[11] = 0x00;	// section_number
+								pPAT[12] = 0x00;	// last_section_number
+
+								pPAT[13] = 0x00;	// program_number(8/16)
+								pPAT[14] = 0x00;	// program_number(8/16)
+								pPAT[15] = 0xe0;	// reserved(3) + network_PID(5/13)
+								pPAT[16] = 0x10;	// network_PID(8/13)
+
+								// 対象ServiceIDのテーブルコピー
+								pPAT[17] = rawPat[off];
+								pPAT[18] = rawPat[off+1];
+								pPAT[19] = rawPat[off+2];
+								pPAT[20] = rawPat[off+3];
+
+								// CRC_32
+								DWORD crc = CalcCRC32(&pPAT[5], 16);
+								pPAT[21] = (BYTE)(crc >> 24);
+								pPAT[22] = (BYTE)((crc >> 16) & 0xff);
+								pPAT[23] = (BYTE)((crc >> 8) & 0xff);
+								pPAT[24] = (BYTE)(crc & 0xff);
+
+								::memset(&pPAT[25], 0xff, TS_PKTSIZE - 25);
+
+								ltsid = tsid;
+								pidPMT = pid;
+								// PAT更新時には必ずPMT及びCATの更新処理を行う
+								lpmt_version = lcat_version = 0xff;
+								pidEMM = 0xffff;
+								// PATより先に分割PMTの先頭が来ていた場合、そのPMTは破棄
+								bSplitPMT = FALSE;
+								// なんとなく
+								wpmt_ci = 0xff;
+							}
+							else
+							{
+								if (pat_ci == 0x1f)
+									pat_ci = 0x10;
+								else
+									pat_ci++;
+								pPAT[3] = pat_ci;
+							}
+							::memcpy(&pTsBuf[pos], pPAT, TS_PKTSIZE);
+							pos += TS_PKTSIZE;
+						}
+					}
+					/*
 					// ビットエラー無しかつpayload先頭かつadaptation_field無し、PSIのpointer_fieldは0x00の前提
 					if (!(pSrc[1] & 0x80) && (pSrc[1] & 0x40) && !(pSrc[3] & 0x20) && (pSrc[4] == 0x00))
 					{
@@ -1194,6 +1303,7 @@ void *cBonDriverSplitter::TsSplitter(LPVOID pv)
 							pos += TS_PKTSIZE;
 						}
 					}
+					*/
 				}
 				else if (pid == 0x0001)	// CAT
 				{

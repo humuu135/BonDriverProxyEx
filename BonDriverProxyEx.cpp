@@ -53,12 +53,20 @@ static BOOL IsTagMatch(const char *line, const char *tag, char **value)
 
 static int Init(int ac, char *av[])
 {
-	if (ac < 3)
-		return -1;
+	if (ac > 1) {
 	::strncpy(g_Host, av[1], sizeof(g_Host) - 1);
 	g_Host[sizeof(g_Host) - 1] = '\0';
+	}
+	else {
+		strcpy(g_Host, "::"); 
+	}
+	if (ac > 2) {
 	::strncpy(g_Port, av[2], sizeof(g_Port) - 1);
 	g_Port[sizeof(g_Port) - 1] = '\0';
+	}
+	else {
+		strcpy(g_Port, "1192"); 
+	}
 	if (ac > 3)
 	{
 		g_OpenTunerRetDelay = ::atoi(av[3]);
@@ -179,7 +187,7 @@ cProxyServerEx::cProxyServerEx() : m_Error(m_c, m_m), m_fifoSend(m_c, m_m), m_fi
 {
 	m_s = INVALID_SOCKET;
 	m_hModule = NULL;
-	m_pIBon = m_pIBon2 = m_pIBon3 = NULL;
+	m_pIBon = m_pIBon2 = m_pIBon3 = m_pIBon4 = NULL;
 	m_bTunerOpen = FALSE;
 	m_bChannelLock = 0;
 	m_hTsRead = 0;
@@ -370,6 +378,7 @@ DWORD cProxyServerEx::Process()
 								m_pIBon = (*it)->m_pIBon;
 								m_pIBon2 = (*it)->m_pIBon2;
 								m_pIBon3 = (*it)->m_pIBon3;
+								m_pIBon4 = (*it)->m_pIBon4;
 								break;
 							}
 							// ここに来るのは上より更にレアケース
@@ -710,6 +719,7 @@ DWORD cProxyServerEx::Process()
 									m_pIBon = (*it)->m_pIBon;
 									m_pIBon2 = (*it)->m_pIBon2;
 									m_pIBon3 = (*it)->m_pIBon3;
+									m_pIBon4 = (*it)->m_pIBon4;
 									m_bTunerOpen = TRUE;
 									m_hTsRead = (*it)->m_hTsRead;	// この時点でもNULLの可能性はゼロではない
 									m_pTsReaderArg = (*it)->m_pTsReaderArg;
@@ -995,7 +1005,23 @@ DWORD cProxyServerEx::Process()
 						port = 0;
 					}
 					std::vector<stDriver> &vstDriver = DriversMap[(*it)->m_pDriversMapKey];
-					len = ::sprintf(buf, "%02d: [%s]:[%d] / [%s][%s] / space[%u] ch[%u]\n", num, addr, port, (*it)->m_pDriversMapKey, vstDriver[(*it)->m_iDriverNo].strBonDriver, (*it)->m_dwSpace, (*it)->m_dwChannel);
+					//len = ::sprintf(buf, "%02d: [%s]:[%d] / [%s][%s] / space[%u] ch[%u]\n", num, addr, port, (*it)->m_pDriversMapKey, vstDriver[(*it)->m_iDriverNo].strBonDriver, (*it)->m_dwSpace, (*it)->m_dwChannel);
+					//len = ::sprintf(buf, "%02d: [%s]:[%d] / [%s][%s] / space[%u] ch[%u] signal[%2.2f] prebec[%llu/%llu] postbec[%llu/%llu] pec[%llu/%llu]\n"
+					//	, num, addr, port, (*it)->m_pDriversMapKey, vstDriver[(*it)->m_iDriverNo].strBonDriver, (*it)->m_dwSpace, (*it)->m_dwChannel
+					//	, ((*it)->m_pIBon ? (*it)->m_pIBon->GetSignalLevel() : 0.0)
+					//	, ((*it)->m_pIBon4 ? (*it)->m_pIBon4->GetPreErrorBitCount() : (QWORD)0)
+					//	, ((*it)->m_pIBon4 ? (*it)->m_pIBon4->GetPreTotalBitCount() : (QWORD)0)
+					//	, ((*it)->m_pIBon4 ? (*it)->m_pIBon4->GetPostErrorBitCount() : (QWORD)0)
+					//	, ((*it)->m_pIBon4 ? (*it)->m_pIBon4->GetPostTotalBitCount() : (QWORD)0)
+					//	, ((*it)->m_pIBon4 ? (*it)->m_pIBon4->GetErrorBlockCount() : (QWORD)0)
+					//	, ((*it)->m_pIBon4 ? (*it)->m_pIBon4->GetTotalBlockCount() : (QWORD)0));
+					char channel_name[1024];
+					len = ::sprintf(buf, "%02d: [%s]:[%d] / [%s][%s] / space[%u] ch[%u] name[%s] signal[%2.2f] per[%llu/%llu]\n"
+						, num, addr, port, (*it)->m_pDriversMapKey, vstDriver[(*it)->m_iDriverNo].strBonDriver, (*it)->m_dwSpace, (*it)->m_dwChannel
+						, (*it)->GetChannelName(channel_name, sizeof(channel_name))
+						, ((*it)->m_pIBon ? (*it)->m_pIBon->GetSignalLevel() : 0.0)
+						, ((*it)->m_pIBon4 ? (*it)->m_pIBon4->GetErrorBlockCount() : (QWORD)0)
+						, ((*it)->m_pIBon4 ? (*it)->m_pIBon4->GetTotalBlockCount() : (QWORD)0));
 					if ((size_t)len >= left)
 					{
 						left += size;
@@ -1174,7 +1200,7 @@ void cProxyServerEx::makePacket(enumCommand eCmd, LPCTSTR str)
 {
 	int i;
 	for (i = 0; str[i]; i++);
-	register size_t size = (i + 1) * sizeof(TCHAR);
+	size_t size = (i + 1) * sizeof(TCHAR);
 	cPacketHolder *p = new cPacketHolder(eCmd, size);
 	::memcpy(p->m_pPacket->payload, str, size);
 	m_fifoSend.Push(p);
@@ -1182,7 +1208,7 @@ void cProxyServerEx::makePacket(enumCommand eCmd, LPCTSTR str)
 
 void cProxyServerEx::makePacket(enumCommand eCmd, BYTE *pSrc, DWORD dwSize, float fSignalLevel)
 {
-	register size_t size = (sizeof(DWORD) * 2) + dwSize;
+	size_t size = (sizeof(DWORD) * 2) + dwSize;
 	cPacketHolder *p = new cPacketHolder(eCmd, size);
 	union {
 		DWORD dw;
@@ -1432,7 +1458,7 @@ BOOL cProxyServerEx::SelectBonDriver(LPCSTR p, BYTE bChannelLock)
 			StopTsReceive();
 
 		// eSetChannel2からも呼ばれるので、各種項目再初期化
-		m_pIBon = m_pIBon2 = m_pIBon3 = NULL;
+		m_pIBon = m_pIBon2 = m_pIBon3 = m_pIBon4 = NULL;
 		m_bTunerOpen = FALSE;
 		m_hTsRead = 0;
 		m_pTsReaderArg = NULL;
@@ -1614,6 +1640,7 @@ BOOL cProxyServerEx::SelectBonDriver(LPCSTR p, BYTE bChannelLock)
 		m_pIBon = pCandidate->m_pIBon;	// pCandidate->m_pIBonがNULLの可能性はゼロではない
 		m_pIBon2 = pCandidate->m_pIBon2;
 		m_pIBon3 = pCandidate->m_pIBon3;
+		m_pIBon4 = pCandidate->m_pIBon4;
 		m_bTunerOpen = pCandidate->m_bTunerOpen;
 		m_hTsRead = pCandidate->m_hTsRead;
 		m_pTsReaderArg = pCandidate->m_pTsReaderArg;
@@ -1649,12 +1676,46 @@ IBonDriver *cProxyServerEx::CreateBonDriver()
 			{
 				m_pIBon2 = dynamic_cast<IBonDriver2 *>(m_pIBon);
 				m_pIBon3 = dynamic_cast<IBonDriver3 *>(m_pIBon);
+				m_pIBon4 = dynamic_cast<IBonDriver4 *>(m_pIBon);
 			}
 		}
 		else
 			::fprintf(stderr, "CreateBonDriver(): %s\n", err);
 	}
 	return m_pIBon;
+}
+
+static int RevConvert(LPCTSTR wSrc, char *dst, size_t dstsize)
+{
+	char *src = (char*)wSrc;
+	iconv_t d = iconv_open("UTF-8", "UTF-16LE");
+	if (d == (iconv_t)-1)
+		return -1;
+	int n = 0;
+	while (1)
+	{
+		if(src[n]=='\0' && src[n+1]=='\0')
+			break;
+		n += 2;
+	}
+	size_t srclen = n + 2;	// 終端NULL込み
+	size_t dstlen = dstsize - 1;
+	size_t ret = iconv(d, &src, &srclen, &dst, &dstlen);
+	*dst = '\0';
+	iconv_close(d);
+	if (ret == (size_t)-1)
+		return -2;
+	return 0;
+}
+
+const char* cProxyServerEx::GetChannelName(char *buf, size_t size)
+{
+	static char empty_text[] = "<null>";
+	LPCTSTR wChannelName = this->m_pIBon2 ? this->m_pIBon2->EnumChannelName(this->m_dwSpace, this->m_dwChannel) : NULL;
+	if (wChannelName == NULL || RevConvert(wChannelName, buf, size) != 0) {
+		return empty_text;
+	}
+	return buf;
 }
 
 const BOOL cProxyServerEx::OpenTuner(void)
@@ -1732,10 +1793,59 @@ const BOOL cProxyServerEx::SetLnbPower(const BOOL bEnable)
 	return b;
 }
 
+const QWORD cProxyServerEx::GetPreErrorBitCount(void)
+{
+	QWORD d = 0;
+	if (m_pIBon4)
+		d = m_pIBon4->GetPreErrorBitCount();
+	return d;
+}
+
+const QWORD cProxyServerEx::GetPreTotalBitCount(void)
+{
+	QWORD d = 0;
+	if (m_pIBon4)
+		d = m_pIBon4->GetPreTotalBitCount();
+	return d;
+}
+
+const QWORD cProxyServerEx::GetPostErrorBitCount(void)
+{
+	QWORD d = 0;
+	if (m_pIBon4)
+		d = m_pIBon4->GetPostErrorBitCount();
+	return d;
+}
+
+const QWORD cProxyServerEx::GetPostTotalBitCount(void)
+{
+	QWORD d = 0;
+	if (m_pIBon4)
+		d = m_pIBon4->GetPostTotalBitCount();
+	return d;
+}
+
+const QWORD cProxyServerEx::GetErrorBlockCount(void)
+{
+	QWORD d = 0;
+	if (m_pIBon4)
+		d = m_pIBon4->GetErrorBlockCount();
+	return d;
+}
+
+const QWORD cProxyServerEx::GetTotalBlockCount(void)
+{
+	QWORD d = 0;
+	if (m_pIBon4)
+		d = m_pIBon4->GetTotalBlockCount();
+	return d;
+}
+
 static int Listen(char *host, char *port)
 {
 	addrinfo hints, *results, *rp;
 	SOCKET lsock, csock;
+	struct timeval timeout;
 
 	::memset(&hints, 0, sizeof(hints));
 	hints.ai_family = AF_UNSPEC;
@@ -1785,6 +1895,10 @@ static int Listen(char *host, char *port)
 			continue;
 		}
 
+		timeout.tv_sec = 10;
+		timeout.tv_usec = 0;
+		setsockopt(csock, SOL_SOCKET, SO_SNDTIMEO, (const char *)&timeout, sizeof(timeout));
+
 		cProxyServerEx *pProxy = new cProxyServerEx();
 		pProxy->setSocket(csock);
 
@@ -1813,13 +1927,13 @@ int main(int argc, char *argv[])
 		return 0;
 	}
 
-#ifndef DEBUG
-	if (daemon(1, 1))
-	{
-		perror("daemon");
-		return -1;
-	}
-#endif
+// #ifndef DEBUG
+// 	if (daemon(1, 1))
+// 	{
+// 		perror("daemon");
+// 		return -1;
+// 	}
+// #endif
 
 	struct sigaction sa;
 	memset(&sa, 0, sizeof(sa));

@@ -11,6 +11,7 @@ typedef const char *			LPCSTR;
 typedef int						SOCKET;
 typedef void *					HMODULE;
 typedef void *					LPVOID;
+typedef unsigned long long		QWORD;
 
 #define TRUE			1
 #define FALSE			0

@@ -3,8 +3,9 @@
 
 namespace BonDriver_LinuxPT {
 
-static char g_strSpace[32];
-static stChannel g_stChannels[2][MAX_CH];
+#define STR_SPACE_SIZE 32
+static char g_strSpace[2][2][STR_SPACE_SIZE];
+static stChannel g_stChannels[2][2][MAX_CH];
 static char g_Device[32];
 static int g_Type;		// 0 : ISDB_S / 1 : ISDB_T
 static BOOL g_MustStop;
@@ -86,11 +87,14 @@ static int Init()
 		return -2;
 	for (int i = 0; i < MAX_CH; i++)
 	{
-		g_stChannels[0][i].bUnused = TRUE;
-		g_stChannels[1][i].bUnused = TRUE;
+		g_stChannels[0][0][i].bUnused = TRUE;
+		g_stChannels[0][1][i].bUnused = TRUE;
+		g_stChannels[1][0][i].bUnused = TRUE;
+		g_stChannels[1][1][i].bUnused = TRUE;
 	}
 
 	int idx = 0;
+	int space = 0;
 	BOOL bdFlag = FALSE;
 	BOOL blFlag = FALSE;
 	BOOL bsFlag = FALSE;
@@ -105,10 +109,18 @@ static int Init()
 			*p-- = '\0';
 		if (p < buf)
 			continue;
-		if ((idx != 0) && IsTagMatch(buf, "#ISDB_S", NULL))
+		if (((idx != 0) || (space != 0)) && IsTagMatch(buf, "#ISDB_S_BS", NULL)) {
 			idx = 0;
-		else if ((idx != 1) && IsTagMatch(buf, "#ISDB_T", NULL))
+			space = 0;
+		}
+		else if (((idx != 0) || (space != 1)) && IsTagMatch(buf, "#ISDB_S_CS110", NULL)) {
+			idx = 0;
+			space = 1;
+		}
+		else if ((idx != 1) && IsTagMatch(buf, "#ISDB_T", NULL)) {
 			idx = 1;
+			space = 0;
+		}
 		else if (!bdFlag && IsTagMatch(buf, "#DEVICE", &p))
 		{
 			::strncpy(g_Device, p, sizeof(g_Device) - 1);
@@ -134,11 +146,22 @@ static int Init()
 				}
 				cBonDriverLinuxPT::m_sbPT = FALSE;
 			}
-			if (g_Type == 0)
-				p = (char *)"BS/CS110";
-			else
-				p = (char *)"UHF";
-			if (Convert(p, g_strSpace, sizeof(g_strSpace)) < 0)
+			if (Convert((char *)"BS", g_strSpace[0][0], STR_SPACE_SIZE) < 0)
+			{
+				::fclose(fp);
+				return -3;
+			}
+			if (Convert((char *)"CS110", g_strSpace[0][1], STR_SPACE_SIZE) < 0)
+			{
+				::fclose(fp);
+				return -3;
+			}
+			if (Convert((char *)"地デジ", g_strSpace[1][0], STR_SPACE_SIZE) < 0)
+			{
+				::fclose(fp);
+				return -3;
+			}
+			if (Convert((char *)"地デジ", g_strSpace[1][1], STR_SPACE_SIZE) < 0)
 			{
 				::fclose(fp);
 				return -3;
@@ -244,16 +267,16 @@ static int Init()
 				DWORD dw = ::atoi(cp[1]);
 				if (dw < MAX_CH)
 				{
-					if (Convert(cp[0], g_stChannels[idx][dw].strChName, MAX_CN_LEN) < 0)
+					if (Convert(cp[0], g_stChannels[idx][space][dw].strChName, MAX_CN_LEN) < 0)
 					{
 						::fclose(fp);
 						return -4;
 					}
-					g_stChannels[idx][dw].freq.frequencyno = ::atoi(cp[2]);
-					g_stChannels[idx][dw].freq.slot = ::atoi(cp[3]);
+					g_stChannels[idx][space][dw].freq.frequencyno = ::atoi(cp[2]);
+					g_stChannels[idx][space][dw].freq.slot = ::atoi(cp[3]);
 					if (g_UseServiceID)
-						g_stChannels[idx][dw].ServiceID = ::strtoul(cp[4], NULL, 10);
-					g_stChannels[idx][dw].bUnused = FALSE;
+						g_stChannels[idx][space][dw].ServiceID = ::strtoul(cp[4], NULL, 10);
+					g_stChannels[idx][space][dw].bUnused = FALSE;
 				}
 			}
 		}
@@ -485,20 +508,28 @@ const BOOL cBonDriverLinuxPT::IsTunerOpening(void)
 
 LPCTSTR cBonDriverLinuxPT::EnumTuningSpace(const DWORD dwSpace)
 {
-	if (dwSpace != 0)
+	if (g_Type == 0) {
+		// BS / CS110
+		if (dwSpace == 0 || dwSpace == 1)
+			return (LPCTSTR)g_strSpace[g_Type][dwSpace];
+	}
+	else if (g_Type == 1) {
+		// 地デジ
+		if (dwSpace == 0)
+			return (LPCTSTR)g_strSpace[g_Type][dwSpace];
+	}
 		return NULL;
-	return (LPCTSTR)g_strSpace;
 }
 
 LPCTSTR cBonDriverLinuxPT::EnumChannelName(const DWORD dwSpace, const DWORD dwChannel)
 {
-	if (dwSpace != 0)
+	if (dwSpace != 0 && dwSpace != 1)
 		return NULL;
 	if (dwChannel >= MAX_CH)
 		return NULL;
-	if (g_stChannels[g_Type][dwChannel].bUnused)
+	if (g_stChannels[g_Type][dwSpace][dwChannel].bUnused)
 		return NULL;
-	return (LPCTSTR)(g_stChannels[g_Type][dwChannel].strChName);
+	return (LPCTSTR)(g_stChannels[g_Type][dwSpace][dwChannel].strChName);
 }
 
 const BOOL cBonDriverLinuxPT::SetChannel(const DWORD dwSpace, const DWORD dwChannel)
@@ -506,11 +537,11 @@ const BOOL cBonDriverLinuxPT::SetChannel(const DWORD dwSpace, const DWORD dwChan
 	BOOL bFlag;
 	if (!m_bTuner)
 		goto err;
-	if (dwSpace != 0)
+	if (dwSpace != 0 && dwSpace != 1)
 		goto err;
 	if (dwChannel >= MAX_CH)
 		goto err;
-	if (g_stChannels[g_Type][dwChannel].bUnused)
+	if (g_stChannels[g_Type][dwSpace][dwChannel].bUnused)
 		goto err;
 	if (dwChannel == m_dwChannel)
 		return TRUE;
@@ -520,14 +551,14 @@ const BOOL cBonDriverLinuxPT::SetChannel(const DWORD dwSpace, const DWORD dwChan
 	{
 		if (m_dwChannel != 0x7fffffff)
 		{
-			if ((g_stChannels[g_Type][dwChannel].freq.frequencyno == g_stChannels[g_Type][m_dwChannel].freq.frequencyno) &&
-				(g_stChannels[g_Type][dwChannel].freq.slot == g_stChannels[g_Type][m_dwChannel].freq.slot))
+			if ((g_stChannels[g_Type][dwSpace][dwChannel].freq.frequencyno == g_stChannels[g_Type][dwSpace][m_dwChannel].freq.frequencyno) &&
+				(g_stChannels[g_Type][dwSpace][dwChannel].freq.slot == g_stChannels[g_Type][dwSpace][m_dwChannel].freq.slot))
 			{
 				bFlag = FALSE;
 			}
 		}
 		m_bChannelChanged = TRUE;
-		m_dwServiceID = g_stChannels[g_Type][dwChannel].ServiceID;
+		m_dwServiceID = g_stChannels[g_Type][dwSpace][dwChannel].ServiceID;
 	}
 
 	if (bFlag)
@@ -539,7 +570,7 @@ const BOOL cBonDriverLinuxPT::SetChannel(const DWORD dwSpace, const DWORD dwChan
 			m_hTsRead = 0;
 			::ioctl(m_fd, STOP_REC, 0);
 		}
-		if (::ioctl(m_fd, SET_CHANNEL, &(g_stChannels[g_Type][dwChannel].freq)) < 0)
+		if (::ioctl(m_fd, SET_CHANNEL, &(g_stChannels[g_Type][dwSpace][dwChannel].freq)) < 0)
 		{
 			::fprintf(stderr, "SetChannel() ioctl(SET_CHANNEL) error: %s\n", g_Device);
 			goto err;
@@ -709,9 +740,9 @@ void *cBonDriverLinuxPT::TsSplitter(LPVOID pv)
 	BYTE *pTsBuf, pPAT[TS_PKTSIZE];
 	BYTE pPMT[4104+TS_PKTSIZE];	// 4104 = 8(TSヘッダ + pointer_field + table_idからsection_length) + 4096(セクション長最大値)
 	BYTE pPMTPackets[TS_PKTSIZE*32];
-	int pos, iNumSplit;
-	unsigned char pat_ci, rpmt_ci, wpmt_ci, lpmt_version, lcat_version, ver;
-	unsigned short ltsid, pidPMT, pidEMM, pmt_tail;
+	int pos, iNumSplit = 0;
+	unsigned char pat_ci, rpmt_ci = 0, wpmt_ci, lpmt_version, lcat_version, ver;
+	unsigned short ltsid, pidPMT, pidEMM, pmt_tail = 0;
 	BOOL bChangePMT, bSplitPMT, bPMTComplete;
 	pid_set pids, save_pids[2], *p_new_pids, *p_old_pids;
 

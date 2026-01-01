@@ -43,7 +43,7 @@ static const size_t g_TsFifoSize = TS_FIFOSIZE;
 #define MAX_DRIVER			16		// 99以下
 #define MAX_SPACE			16		// 99以下
 #define MAX_SPACE_SIZE		128
-#define MAX_CH				128		// 999以下
+#define MAX_CH				192		// 999以下
 #define MAX_CN_SIZE			128
 
 struct stChannel {

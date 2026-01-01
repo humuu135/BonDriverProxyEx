@@ -19,11 +19,11 @@
 #include <linux/dvb/dmx.h>
 #include <linux/dvb/frontend.h>
 #include "typedef.h"
-#include "IBonDriver2.h"
+#include "IBonDriver4.h"
 
 namespace BonDriver_DVB {
 
-#define MAX_CH				128
+#define MAX_CH				192
 #define MAX_CN_LEN			64
 
 #define TS_SYNC_BYTE		0x47
@@ -55,9 +55,14 @@ struct stChannel {
 	stFrequency freq;
 	DWORD ServiceID;	// WORDで良いんだけどアライメント入るとどうせ同じなので
 	BOOL bUnused;
+	// SPHD
+	fe_sec_tone_mode tone_mode;	// SEC_TONE_OFF : JCSAT-3, SEC_TONE_ON : JCSAT-4
+	fe_sec_voltage voltage;	// SEC_VOLTAGE_13 : V, SEC_VOLTAGE_18 : H
+	DWORD dwFrequency;	// For satellite delivery systems, the frequency is in kHz
+	fe_delivery_system delivery_system;	// SYS_DVBS2 : HD, SYS_DVBS : SD, SYS_ISDBS : BS/CS110, SYS_ISDBT : ISDBT
 };
 
-class cBonDriverDVB : public IBonDriver2 {
+class cBonDriverDVB : public IBonDriver4 {
 	pthread_cond_t m_c;
 	pthread_mutex_t m_m;
 	cTSFifo m_fifoTS;
@@ -83,6 +88,12 @@ class cBonDriverDVB : public IBonDriver2 {
 	DWORD m_dwUnitSize;
 	DWORD m_dwSyncBufPos;
 	BYTE m_SyncBuf[256];
+	QWORD m_PreErrorBitCount;
+	QWORD m_PreTotalBitCount;
+	QWORD m_PostErrorBitCount;
+	QWORD m_PostTotalBitCount;
+	QWORD m_ErrorBlockCount;
+	QWORD m_TotalBlockCount;
 
 	void TsFlush(BOOL bUseServiceID)
 	{
@@ -124,6 +135,19 @@ public:
 	const BOOL SetChannel(const DWORD dwSpace, const DWORD dwChannel);
 	const DWORD GetCurSpace(void);
 	const DWORD GetCurChannel(void);
+
+	// IBonDriver3
+	const DWORD GetTotalDeviceNum(void);
+	const DWORD GetActiveDeviceNum(void);
+	const BOOL SetLnbPower(const BOOL bEnable);
+
+	// IBonDriver4
+	const QWORD GetPreErrorBitCount(void);
+	const QWORD GetPreTotalBitCount(void);
+	const QWORD GetPostErrorBitCount(void);
+	const QWORD GetPostTotalBitCount(void);
+	const QWORD GetErrorBlockCount(void);
+	const QWORD GetTotalBlockCount(void);
 };
 
 }
